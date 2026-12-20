@@ -1,10 +1,14 @@
 # FFS Lite -> Android APK, all in this one file.
-# Put this file at .github/workflows/build-apk.yml and your FFS-Lite.html in the repo root.
+# วิธีใช้: วางไฟล์นี้ที่ .github/workflows/build-apk.yml และวาง FFS-Lite.html ไว้ที่ root ของ repo
+# เสร็จแล้วไฟล์ FFS-Lite.apk จะอยู่ในหน้า Releases ของ repo (กดดาวน์โหลดบนมือถือได้เลย)
 name: Build FFS Lite APK
 
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -29,13 +33,12 @@ jobs:
           HTML=""
           [ -f FFS-Lite.html ] && HTML=FFS-Lite.html
           [ -z "$HTML" ] && HTML=$(ls *.html 2>/dev/null | head -1 || true)
-          if [ -z "$HTML" ]; then echo "::error::Upload FFS-Lite.html to the repository root"; exit 1; fi
+          if [ -z "$HTML" ]; then echo "::error::ยังไม่มีไฟล์ FFS-Lite.html ใน repo (อัปโหลดไว้ที่ root)"; exit 1; fi
           echo "Using $HTML"
           mkdir -p ffs-build/app/src/main/assets ffs-build/app/src/main/res/mipmap-xhdpi
           cp "$HTML" ffs-build/app/src/main/assets/index.html
           # App icon: the page's own favicon
           grep -o -m1 'data:image/png;base64,[^"]*' "$HTML" | head -1 | cut -d, -f2 | base64 -d > ffs-build/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-          ls -la ffs-build/app/src/main/assets ffs-build/app/src/main/res/mipmap-xhdpi
 
       - name: Write the Android project
         working-directory: ffs-build
@@ -164,6 +167,7 @@ jobs:
           import android.print.PrintManager;
           import android.util.Base64;
           import android.view.View;
+          import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
@@ -195,30 +199,17 @@ jobs:
               private ValueCallback<Uri[]> fileCallback;
               private byte[] pendingBytes;
 
-              // Runs in the page after it loads: send downloads and print to Android.
+              // After the page loads: add mobile.js (touch bar, saving through Android, first-run guide).
               private static final String INJECT =
-                      "(function(){if(window.__ffsAndroid)return;window.__ffsAndroid=1;" +
-                      "var orig=HTMLAnchorElement.prototype.click;" +
-                      "HTMLAnchorElement.prototype.click=function(){" +
-                      " var h=this.href||'';" +
-                      " if(this.hasAttribute('download')&&(h.indexOf('blob:')===0||h.indexOf('data:')===0)){" +
-                      "  var name=this.download||'ffs-file';" +
-                      "  fetch(h).then(function(r){return r.blob();}).then(function(b){" +
-                      "   var fr=new FileReader();" +
-                      "   fr.onload=function(){var s=fr.result;FFSAndroid.save(name,b.type||'application/octet-stream',s.substring(s.indexOf(',')+1));};" +
-                      "   fr.readAsDataURL(b);" +
-                      "  }).catch(function(e){FFSAndroid.toast('Save failed: '+e);});" +
-                      "  return;" +
-                      " }" +
-                      " return orig.call(this);" +
-                      "};" +
-                      "window.print=function(){FFSAndroid.print();};" +
-                      "})();";
+                      "(function(){if(window.__ffsMobileLoad)return;window.__ffsMobileLoad=1;" +
+                      "var s=document.createElement('script');s.charset='utf-8';s.src='/assets/mobile.js';" +
+                      "document.head.appendChild(s);})();";
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
 
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   web = new WebView(this);
                   web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
                   setContentView(web);
@@ -274,7 +265,7 @@ jobs:
                           i.addCategory(Intent.CATEGORY_OPENABLE);
                           i.setType("*/*");   // .ffs / .ffsdrv / .wdr have no MIME type Android knows
                           try {
-                              startActivityForResult(Intent.createChooser(i, "Open file"), REQ_OPEN);
+                              startActivityForResult(Intent.createChooser(i, "เลือกไฟล์"), REQ_OPEN);
                           } catch (ActivityNotFoundException e) {
                               fileCallback = null;
                               toast("No file picker found");
@@ -297,7 +288,7 @@ jobs:
                       try {
                           bytes = Base64.decode(base64, Base64.DEFAULT);
                       } catch (IllegalArgumentException e) {
-                          toast("Save failed");
+                          toast("บันทึกไม่สำเร็จ");
                           return;
                       }
                       runOnUiThread(() -> {
@@ -348,10 +339,25 @@ jobs:
                       try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
                           if (out == null) throw new Exception("no stream");
                           out.write(bytes);
-                          toast("Saved");
+                          toast("บันทึกแล้ว");
                       } catch (Exception e) {
-                          toast("Save failed: " + e.getMessage());
+                          toast("บันทึกไม่สำเร็จ: " + e.getMessage());
                       }
+                  }
+              }
+
+              // Full screen: hide the status and navigation bars (swipe from the edge brings them back for a moment)
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      getWindow().getDecorView().setSystemUiVisibility(
+                              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_FULLSCREEN);
                   }
               }
 
@@ -364,9 +370,9 @@ jobs:
               @Override
               public void onBackPressed() {
                   new AlertDialog.Builder(this)
-                          .setMessage("Exit FFS Lite? Unsaved changes will be lost.")
-                          .setPositiveButton("Exit", (d, w) -> finish())
-                          .setNegativeButton("Cancel", null)
+                          .setMessage("ออกจาก FFS Lite? งานที่ยังไม่บันทึกจะหาย")
+                          .setPositiveButton("ออก", (d, w) -> finish())
+                          .setNegativeButton("ยกเลิก", null)
                           .show();
               }
 
@@ -376,6 +382,149 @@ jobs:
                   super.onDestroy();
               }
           }
+          FFS_EOF
+
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/mobile.js <<'FFS_EOF'
+          // FFS Lite on a phone: a Thai touch bar for what needs a keyboard, saving through Android,
+          // and a short first-run guide. Loaded by the Android app after the page.
+          (function () {
+            if (window.__ffsMobile) return;
+            window.__ffsMobile = 1;
+            var A = window.FFSAndroid;
+
+            // ---------- saving / printing through Android ----------
+            var origClick = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              var h = this.href || "";
+              if (A && this.hasAttribute("download") && (h.indexOf("blob:") === 0 || h.indexOf("data:") === 0)) {
+                var name = this.download || "ffs-file";
+                fetch(h).then(function (r) { return r.blob(); }).then(function (b) {
+                  var fr = new FileReader();
+                  fr.onload = function () { var s = fr.result; A.save(name, b.type || "application/octet-stream", s.substring(s.indexOf(",") + 1)); };
+                  fr.readAsDataURL(b);
+                }).catch(function (e) { A.toast("บันทึกไม่สำเร็จ: " + e); });
+                return;
+              }
+              return origClick.call(this);
+            };
+            if (A) window.print = function () { A.print(); };
+
+            // ---------- sticky modifiers: "no snap" = Alt held, "multi" = Shift held ----------
+            var mods = { alt: false, shift: false };
+            ["altKey", "shiftKey"].forEach(function (k) {
+              var d = Object.getOwnPropertyDescriptor(MouseEvent.prototype, k);
+              if (!d || !d.get) return;
+              var key = k === "altKey" ? "alt" : "shift";
+              Object.defineProperty(MouseEvent.prototype, k, {
+                configurable: true,
+                get: function () { return mods[key] || d.get.call(this); }
+              });
+            });
+
+            // ---------- sending keys to the page ----------
+            function key(k, code) {
+              var ev = new KeyboardEvent("keydown", { key: k, code: code || (k.length === 1 ? "Key" + k.toUpperCase() : k), bubbles: true, cancelable: true });
+              document.body.dispatchEvent(ev);
+              document.body.dispatchEvent(new KeyboardEvent("keyup", { key: k, code: ev.code, bubbles: true }));
+            }
+            function click(id) { var b = document.getElementById(id); if (b && !b.disabled) b.click(); }
+            // The user may have changed shortcut letters in the settings: read them back
+            function letter(tool, def) {
+              try { var k = JSON.parse(localStorage.getItem("ffsLiteKeys") || "{}")[tool]; if (k) return String(k); } catch (e) {}
+              return def;
+            }
+
+            // ---------- the bar ----------
+            var css = document.createElement("style");
+            css.textContent =
+              "#mbar{position:fixed;left:50%;bottom:max(6px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:2147483000;" +
+              "display:flex;flex-direction:column;align-items:center;gap:3px;font:11px/1.15 -apple-system,'Noto Sans Thai',sans-serif;user-select:none;-webkit-user-select:none;max-width:98vw}" +
+              "#mbar .row{display:flex;gap:2px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;background:rgba(30,30,32,.8);padding:3px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.3);max-width:98vw}" +
+              "#mbar .row::-webkit-scrollbar{display:none}" +
+              "#mbar button{flex:0 0 auto;min-width:40px;height:40px;padding:1px 4px;border:0;border-radius:9px;background:transparent;color:#fff;font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px}" +
+              "#mbar button b{font-size:16px;font-weight:600;line-height:1}" +
+              "#mbar button:active,#mbar button.on{background:#0a84ff}" +
+              "#mbar .extra{display:none}#mbar.more .extra{display:flex}" +
+              "#mbar.min .row{display:none}#mbar #mshow{display:none;background:rgba(30,30,32,.7);height:26px;min-width:56px;flex-direction:row;gap:4px}#mbar.min #mshow{display:flex}" +
+              "#mguide{position:fixed;inset:0;z-index:2147483001;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;font:15px/1.55 -apple-system,'Noto Sans Thai',sans-serif}" +
+              "#mguide .card{background:#fff;color:#1d1d1f;max-width:min(560px,92vw);max-height:86vh;overflow:auto;border-radius:16px;padding:18px 20px}" +
+              "#mguide h3{margin:0 0 8px;font-size:18px}#mguide ul{margin:6px 0 12px;padding-left:20px}#mguide li{margin:4px 0}" +
+              "#mguide button{width:100%;height:46px;border:0;border-radius:12px;background:#0a84ff;color:#fff;font:inherit;font-size:16px}";
+            document.head.appendChild(css);
+
+            var bar = document.createElement("div");
+            bar.id = "mbar";
+            function btn(icon, label, fn, cls) {
+              var b = document.createElement("button");
+              b.innerHTML = "<b>" + icon + "</b>" + label;
+              if (cls) b.className = cls;
+              b.addEventListener("click", function (e) { e.preventDefault(); e.stopPropagation(); fn(b); });
+              return b;
+            }
+            function row(cls) { var r = document.createElement("div"); r.className = "row" + (cls ? " " + cls : ""); bar.appendChild(r); return r; }
+
+            var extra = row("extra");
+            extra.append(
+              btn("←", "ขยับ", function () { key("ArrowLeft"); }),
+              btn("→", "ขยับ", function () { key("ArrowRight"); }),
+              btn("↑", "ขยับ", function () { key("ArrowUp"); }),
+              btn("↓", "ขยับ", function () { key("ArrowDown"); }),
+              btn("◫", "3 มิติ", function () { key(letter("body", "k")); }),
+              btn("▭", "ขนาดนอก", function () { key(letter("outline", "o")); }),
+              btn("≋", "แผนที่ลม", function () { key(letter("flow", "v")); }),
+              btn("◐", "ปิด/เปิดชิ้น", function () { key(letter("switchOff", "h")); }),
+              btn("▣", "บันทึกภาพ", function () { key(letter("image", "p")); }),
+              btn("?", "วิธีใช้", function () { guide(true); })
+            );
+
+            var main = row();
+            main.append(
+              btn("↶", "ย้อน", function () { click("undo"); }),
+              btn("↷", "ทำซ้ำ", function () { click("redo"); }),
+              btn("✓", "จบเส้น", function () { key("Escape", "Escape"); }),
+              btn("✕", "ลบ", function () { key("Delete", "Delete"); }),
+              btn("⤢", "พอดีจอ", function () { click("fit"); }),
+              btn("⇆", "สลับจอ", function () { key(letter("panes", "b")); }),
+              btn("⌖", "ไม่ดูด", function (b) { mods.alt = !mods.alt; b.classList.toggle("on", mods.alt); }),
+              btn("⇧", "เลือกหลาย", function (b) { mods.shift = !mods.shift; b.classList.toggle("on", mods.shift); }),
+              btn("⋯", "เพิ่ม", function (b) { bar.classList.toggle("more"); b.classList.toggle("on", bar.classList.contains("more")); }),
+              btn("▾", "ซ่อน", function () { bar.classList.add("min"); })
+            );
+            var show = btn("▴", "ปุ่ม", function () { bar.classList.remove("min"); });
+            show.id = "mshow";
+            bar.appendChild(show);
+            ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "wheel"].forEach(function (t) {
+              bar.addEventListener(t, function (e) { e.stopPropagation(); }, { passive: true });
+            });
+            document.body.appendChild(bar);
+
+            // ---------- first-run guide ----------
+            function guide(force) {
+              try { if (!force && localStorage.getItem("ffsMobileGuide") === "1") return; } catch (e) {}
+              var g = document.createElement("div");
+              g.id = "mguide";
+              g.innerHTML =
+                '<div class="card"><h3>เริ่มใช้ FFS Lite บนมือถือ</h3>' +
+                "<ul>" +
+                "<li><b>วาดผนัง:</b> แตะเครื่องมือ Wall ในแถบซ้าย แล้วแตะทีละจุดตามมุมตู้ เสร็จแล้วกด <b>✓ จบเส้น</b> หรือแตะสองครั้ง</li>" +
+                "<li><b>ใส่ดอก/ท่อ:</b> เลือกเครื่องมือ Driver หรือ Port แล้วแตะบนผนัง กราฟด้านขวาจะขึ้นทันที</li>" +
+                "<li><b>เลือกดอกจากคลัง:</b> แตะดอกที่วางไว้ แล้วกด <b>DB</b> ในแถบช่องค่าด้านบน</li>" +
+                "<li><b>ขนาดตู้จริง:</b> กดปุ่ม Outer size (ใต้ Fit) แล้วแตะตัวเลขเพื่อพิมพ์ ส่วนความลึกตั้งที่ Box → Depth</li>" +
+                "<li><b>ซูม/เลื่อน:</b> ใช้สองนิ้วถ่างเพื่อซูม ลากพื้นที่ว่างเพื่อเลื่อน</li>" +
+                "<li><b>จอเล็ก:</b> กด <b>⇆ สลับจอ</b> เพื่อดูภาพวาดอย่างเดียว กราฟอย่างเดียว หรือทั้งคู่</li>" +
+                "<li><b>⌖ ไม่ดูด</b> = วาดโดยไม่ให้จุดดูดติดกัน, <b>⇧ เลือกหลาย</b> = แตะเลือกผนังหลายแผ่น</li>" +
+                "<li><b>บันทึก:</b> ปุ่ม Save ด้านบน แล้วเลือกที่เก็บไฟล์ .ffs ส่วน Plan คือแบบตัดไม้</li>" +
+                "<li>ปุ่มเล็กไป: ไอคอนเฟือง → UI size ตั้ง 125–150%</li>" +
+                "</ul><button>เข้าใจแล้ว</button></div>";
+              g.querySelector("button").onclick = function () {
+                try { localStorage.setItem("ffsMobileGuide", "1"); } catch (e) {}
+                g.remove();
+              };
+              document.body.appendChild(g);
+            }
+            setTimeout(function () { guide(false); }, 800);
+          })();
           FFS_EOF
 
           mkdir -p .
@@ -395,10 +544,18 @@ jobs:
         run: |
           mkdir -p out
           cp ffs-build/app/build/outputs/apk/debug/app-debug.apk out/FFS-Lite.apk
-          cp ffs-build/NOTICE.txt out/
 
-      - name: Upload APK
+      - name: Upload APK (Actions artifact)
         uses: actions/upload-artifact@v4
         with:
           name: FFS-Lite-apk
-          path: out/
+          path: out/FFS-Lite.apk
+
+      - name: Publish APK (Releases page)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: FFS Lite APK #${{ github.run_number }}
+          body: ดาวน์โหลด FFS-Lite.apk ด้านล่าง แล้วติดตั้งบนมือถือ (เปิดอนุญาต "ติดตั้งแอปที่ไม่รู้จัก" ก่อน)
+          files: out/FFS-Lite.apk
+          make_latest: true
