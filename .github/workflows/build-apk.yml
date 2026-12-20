@@ -1,0 +1,404 @@
+# FFS Lite -> Android APK, all in this one file.
+# Put this file at .github/workflows/build-apk.yml and your FFS-Lite.html in the repo root.
+name: Build FFS Lite APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Find the FFS Lite page
+        run: |
+          HTML=""
+          [ -f FFS-Lite.html ] && HTML=FFS-Lite.html
+          [ -z "$HTML" ] && HTML=$(ls *.html 2>/dev/null | head -1 || true)
+          if [ -z "$HTML" ]; then echo "::error::Upload FFS-Lite.html to the repository root"; exit 1; fi
+          echo "Using $HTML"
+          mkdir -p ffs-build/app/src/main/assets ffs-build/app/src/main/res/mipmap-xhdpi
+          cp "$HTML" ffs-build/app/src/main/assets/index.html
+          # App icon: the page's own favicon
+          grep -o -m1 'data:image/png;base64,[^"]*' "$HTML" | head -1 | cut -d, -f2 | base64 -d > ffs-build/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          ls -la ffs-build/app/src/main/assets ffs-build/app/src/main/res/mipmap-xhdpi
+
+      - name: Write the Android project
+        working-directory: ffs-build
+        run: |
+          set -e
+          mkdir -p .
+          cat > settings.gradle <<'FFS_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FFSLite"
+          include ':app'
+          FFS_EOF
+
+          mkdir -p .
+          cat > build.gradle <<'FFS_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          FFS_EOF
+
+          mkdir -p .
+          cat > gradle.properties <<'FFS_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          FFS_EOF
+
+          mkdir -p app
+          cat > app/build.gradle <<'FFS_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.ffslite.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.ffslite.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.8'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              // Keep the big page as it is inside the APK
+              androidResources {
+                  noCompress 'html'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          FFS_EOF
+
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FFS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:largeHeap="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FFS_EOF
+
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'FFS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">FFS Lite</string>
+          </resources>
+          FFS_EOF
+
+          mkdir -p app/src/main/java/com/ffslite/app
+          cat > app/src/main/java/com/ffslite/app/MainActivity.java <<'FFS_EOF'
+          package com.ffslite.app;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ActivityNotFoundException;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.print.PrintManager;
+          import android.util.Base64;
+          import android.view.View;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import androidx.webkit.WebViewAssetLoader;
+
+          import java.io.OutputStream;
+
+          /**
+           * FFS Lite in a WebView. The page is served from the APK's assets under a real https origin
+           * (WebViewAssetLoader), so Web Workers, WebAssembly and localStorage work as in a browser.
+           * Downloads (<a download> with blob URLs) are caught in the page and saved through the
+           * system "Save as" picker; file inputs open the system file picker; window.print prints the page.
+           */
+          public class MainActivity extends Activity {
+
+              private static final String HOST = "appassets.androidplatform.net";
+              private static final String START_URL = "https://" + HOST + "/assets/index.html";
+              private static final int REQ_OPEN = 1;
+              private static final int REQ_SAVE = 2;
+
+              private WebView web;
+              private ValueCallback<Uri[]> fileCallback;
+              private byte[] pendingBytes;
+
+              // Runs in the page after it loads: send downloads and print to Android.
+              private static final String INJECT =
+                      "(function(){if(window.__ffsAndroid)return;window.__ffsAndroid=1;" +
+                      "var orig=HTMLAnchorElement.prototype.click;" +
+                      "HTMLAnchorElement.prototype.click=function(){" +
+                      " var h=this.href||'';" +
+                      " if(this.hasAttribute('download')&&(h.indexOf('blob:')===0||h.indexOf('data:')===0)){" +
+                      "  var name=this.download||'ffs-file';" +
+                      "  fetch(h).then(function(r){return r.blob();}).then(function(b){" +
+                      "   var fr=new FileReader();" +
+                      "   fr.onload=function(){var s=fr.result;FFSAndroid.save(name,b.type||'application/octet-stream',s.substring(s.indexOf(',')+1));};" +
+                      "   fr.readAsDataURL(b);" +
+                      "  }).catch(function(e){FFSAndroid.toast('Save failed: '+e);});" +
+                      "  return;" +
+                      " }" +
+                      " return orig.call(this);" +
+                      "};" +
+                      "window.print=function(){FFSAndroid.print();};" +
+                      "})();";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  web = new WebView(this);
+                  web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(true);
+                  s.setUseWideViewPort(true);
+                  s.setLoadWithOverviewMode(true);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  s.setTextZoom(100);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                          .setDomain(HOST)
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                          .build();
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return loader.shouldInterceptRequest(request.getUrl());
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri u = request.getUrl();
+                          if (HOST.equals(u.getHost())) return false;
+                          String scheme = u.getScheme();
+                          if ("http".equals(scheme) || "https".equals(scheme) || "mailto".equals(scheme)) {
+                              try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (ActivityNotFoundException ignored) { }
+                          }
+                          return true;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          view.evaluateJavascript(INJECT, null);
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (fileCallback != null) fileCallback.onReceiveValue(null);
+                          fileCallback = callback;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");   // .ffs / .ffsdrv / .wdr have no MIME type Android knows
+                          try {
+                              startActivityForResult(Intent.createChooser(i, "Open file"), REQ_OPEN);
+                          } catch (ActivityNotFoundException e) {
+                              fileCallback = null;
+                              toast("No file picker found");
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.addJavascriptInterface(new Bridge(), "FFSAndroid");
+
+                  if (savedInstanceState != null) web.restoreState(savedInstanceState);
+                  else web.loadUrl(START_URL);
+              }
+
+              private class Bridge {
+                  @JavascriptInterface
+                  public void save(final String name, final String mime, final String base64) {
+                      final byte[] bytes;
+                      try {
+                          bytes = Base64.decode(base64, Base64.DEFAULT);
+                      } catch (IllegalArgumentException e) {
+                          toast("Save failed");
+                          return;
+                      }
+                      runOnUiThread(() -> {
+                          pendingBytes = bytes;
+                          Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType(mime == null || mime.isEmpty() ? "application/octet-stream" : mime);
+                          i.putExtra(Intent.EXTRA_TITLE, name);
+                          try {
+                              startActivityForResult(i, REQ_SAVE);
+                          } catch (ActivityNotFoundException e) {
+                              pendingBytes = null;
+                              toast("No save dialog found");
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void print() {
+                      runOnUiThread(() -> {
+                          PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                          if (pm != null) pm.print("FFS Lite", web.createPrintDocumentAdapter("FFS Lite"), null);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void toast(final String msg) {
+                      MainActivity.this.toast(msg);
+                  }
+              }
+
+              private void toast(final String msg) {
+                  runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_OPEN) {
+                      if (fileCallback != null) {
+                          fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+                          fileCallback = null;
+                      }
+                  } else if (requestCode == REQ_SAVE) {
+                      byte[] bytes = pendingBytes;
+                      pendingBytes = null;
+                      if (resultCode != RESULT_OK || data == null || data.getData() == null || bytes == null) return;
+                      try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                          if (out == null) throw new Exception("no stream");
+                          out.write(bytes);
+                          toast("Saved");
+                      } catch (Exception e) {
+                          toast("Save failed: " + e.getMessage());
+                      }
+                  }
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  web.saveState(outState);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  new AlertDialog.Builder(this)
+                          .setMessage("Exit FFS Lite? Unsaved changes will be lost.")
+                          .setPositiveButton("Exit", (d, w) -> finish())
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (web != null) web.destroy();
+                  super.onDestroy();
+              }
+          }
+          FFS_EOF
+
+          mkdir -p .
+          cat > NOTICE.txt <<'FFS_EOF'
+          FFS Lite - Free Form Speaker Simulator, by H. Schibalsky.
+          app/src/main/assets/index.html is the unmodified FFS Lite 0.8 page.
+          Licensed under the PolyForm Noncommercial License 1.0.0:
+          https://polyformproject.org/licenses/noncommercial/1.0.0
+          This Android wrapper is for non-commercial use only.
+          FFS_EOF
+
+      - name: Build APK
+        working-directory: ffs-build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp ffs-build/app/build/outputs/apk/debug/app-debug.apk out/FFS-Lite.apk
+          cp ffs-build/NOTICE.txt out/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFS-Lite-apk
+          path: out/
